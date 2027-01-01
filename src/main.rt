@@ -117,6 +117,7 @@ mod num;
 mod packed;
 mod read;
 mod ops;
+mod optimize_map;
 mod real;
 mod render;
 mod sculpt;

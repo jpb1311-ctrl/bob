@@ -916,9 +916,21 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
     let mut nodes = String::new();
     let mut node_ids = String::new();
     let mut pi = 0;
+    // AO is evaluated on final placement geometry; never reuse a source mesh across placements.
+    let ao_settings = scene.and_then(|s| s.bake_ao);
+    let ao_on = ao_settings.is_some();
+    let mut ao_points: Vec<(V3, V3)> = Vec::new();
+    let mut ao_indices: Vec<[usize; 3]> = Vec::new();
+    let mut ao_offsets: Vec<usize> = Vec::new();
+    let optimized = scene.map_or(false, |s| s.optimize_map) && whole.is_none()
+        && takes.iter().all(|t| t.poses.is_empty() && t.path.is_empty() && t.shapes == 0);
+    let opt_unit = scene.map_or(rl(1.0), |s| unit_mm(&s.units) * 0.001);
+    let opt_eps = rl(1e-9) / fmax(opt_unit, rl(1e-12));
+    let opt_q = rl(1e-6) / fmax(opt_unit, rl(1e-12));
+    let opt_boxes = if optimized { crate::optimize_map::collect(parts, takes, opt_eps) } else { Vec::new() };
     let groups = match scene {
-        Some(sc) => sc.glb_instances.as_ref(),
-        None => None,
+        Some(sc) if !ao_on => sc.glb_instances.as_ref(),
+        _ => None,
     };
     // The mesh of each group of copies; usize::MAX until it is written.
     let mut emitted = filled(groups.map_or(0, |g| g.groups), usize::MAX);
@@ -968,7 +980,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         if !coat {
             let g = if take.is_some() { "" } else { group_of(tags, name) };
             let base_p = origin(tags, g);
-            let copy = if take.is_some() || path.is_some() || furry(i.up()) { None } else { groups.and_then(|gs| gs.placements.at(pi).as_ref()) };
+            let copy = if take.is_some() || path.is_some() || furry(i.up()) || (optimized && crate::optimize_map::opaque_static(part)) { None } else { groups.and_then(|gs| gs.placements.at(pi).as_ref()) };
             let default_mode = scene.map_or(0, |s| s.pivot_default);
             let mut pivot = base_p;
             if copy.is_none() && take.is_none() {
@@ -1016,13 +1028,17 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             put!(nodes, w!(",\"mesh\":"), index, '}');
             continue;
         }
-        let still = take.is_none() && shapes.is_none() && m.mat.uv().is_empty();
+        let opt_part = optimized && !coat && take.is_none() && path.is_none() && crate::optimize_map::opaque_static(m);
+        let still = !opt_part && !ao_on && take.is_none() && shapes.is_none() && m.mat.uv().is_empty();
         let as_one = if still { twin(&known, m).filter(|i| known.at(*i).smooth == m.smooth) } else { None };
         let own_sh;
         let soup = if let Some(a) = one {
             &a.soup
         } else {
-            own_sh = if as_one.is_none() { shade(m) } else { Shaded::none() };
+            own_sh = if as_one.is_none() {
+                let sh = shade(m);
+                if opt_part { crate::optimize_map::filter(&sh, &opt_boxes, opt_eps) } else { sh }
+            } else { Shaded::none() };
             &own_sh
         };
         if as_one.is_none() && soup.idx.is_empty() {
@@ -1050,7 +1066,8 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             mi = mi.plus(1);
         }
         let mut src = if take.is_some() || shapes.is_some() { copied(&soup.idx) } else { Vec::new() };
-        let mut sh = weld(soup, &mut src);
+        let mut sh = if opt_part { crate::optimize_map::weld_map(soup, opt_q) } else { weld(soup, &mut src) };
+        if opt_part { crate::optimize_map::finish(&mut sh); }
         let mut from: Vec<u32> = Vec::new();
         let mut n_nrm = data.n.plus(1);
         if let Some(i) = as_one {
@@ -1095,6 +1112,30 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             push_uvs(&mut data.bin, &sh.uv);
             data.table(at, sh.uv.len(), w!("5126,\"type\":\"VEC2\""), w!(",\"target\":34962"), w!(""));
         }
+        let ao_access = data.n;
+        if ao_on {
+            let base = ao_points.len();
+            let offset = data.bin.len();
+            let (alpha, cut) = scene.map_or((m.mat.alpha, rl(0.0)), |s| s.cut(&m.mat));
+            // Transparent, cutout and textured surfaces have no conservative geometry-only occlusion.
+            let opaque = alpha >= rl(1.0) && cut <= rl(0.0) && m.mat.transmission <= rl(0.0)
+                && !coat && (one.is_some() || (m.mat.gl == 0 && m.mat.ti == [0; 6]));
+            for (p, normal) in sh.pos.iter().zip(sh.nrm.iter()) {
+                ao_points.put((*p, *normal));
+                ao_offsets.put(data.bin.len());
+                push_u32(&mut data.bin, 0);
+            }
+            let mut i = 0;
+            while opaque && i.plus(2) < sh.idx.len() {
+                ao_indices.put([
+                    base.plus(*sh.idx.at(i) as usize),
+                    base.plus(*sh.idx.at(i.plus(1)) as usize),
+                    base.plus(*sh.idx.at(i.plus(2)) as usize),
+                ]);
+                i = i.plus(3);
+            }
+            data.table(offset, sh.pos.len(), w!("5126"), w!(",\"target\":34962"), w!(",\"type\":\"SCALAR\""));
+        }
         let mat = material(&m.mat, m.mat.thin > 0 && (one.is_some() || is_open(m)), one.is_some(), scene, &mut pics, &mut ext_used);
         // Parts share one glTF material when its name and all its values are equal.
         let mat_i = mat_keys.iter().position(|k| is(k, &mat)).unwrap_or(mat_keys.len());
@@ -1109,6 +1150,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         if !sh.uv.is_empty() {
             put!(meshes, p!(",\"TEXCOORD_0\":"), n_uv);
         }
+        if ao_on { put!(meshes, ",\"_CDUEL_AO\":", ao_access); }
         put!(meshes, p!("},\"indices\":"), n_nrm.plus(1), p!(",\"material\":"), mat_i);
         if let Some(s) = shapes {
             let mut all = String::new();
@@ -1134,6 +1176,17 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         put!(meshes, '}');
         free!(src);
     }
+    // Fill the reserved AO scalars using one BVH on final indexed placement geometry.
+    if let Some(settings) = ao_settings {
+        let values = crate::render::vertex_ao(&ao_points, &ao_indices, settings, scene.map_or(1, |s| s.render.threads));
+        for (value, offset) in values.iter().zip(ao_offsets.iter()) {
+            let bytes = value.to_le_bytes();
+            for i in 0..4 {
+                *data.bin.at_mut(offset.plus(i)) = bytes[i];
+            }
+        }
+    }
+    free!(ao_points, ao_indices, ao_offsets);
     // Lights and camera.
     let mut lights_json = String::new();
     let mut cams = String::new();

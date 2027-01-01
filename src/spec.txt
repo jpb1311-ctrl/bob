@@ -58,6 +58,8 @@ rain(amount=1, size=1, wind=, gust=, fog=, wet=0..1) also wets what faces up, wi
 fog(amount=0.02, height=m, wind=, gust=): with halos and beams of the lights; 0.02 hides what is 200 m off. wind((x,y,z), gust=0.4): the wind for snow, rain, fog and fur. Render on the CPU
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 @scene
+bake_ao(samples=64, radius=0.18, bias=0.001): static GLB vertex ambient occlusion in source units. _CDUEL_AO is float32 SCALAR openness 0..1 per POSITION; non-opaque and textured occluders skipped; no skeletal, morph or physical dynamics.
+optimize_map(): static GLB export; whole scene, closed box-face cull, per-part weld, coplanar merge and cache reorder. Opt-in; incompatible with --merge.
 light(kind, at=|[points], dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=m|(w,h)) sun(dir, strength=); camera(at, look, fov=40, aperture=, focus=, roll=deg, ortho=false)
  a sun shines along dir=, power=3; others need 10 W at 0.5 m, 40 at 1 m, 1000 at 5 m, outside of solids
 world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, sun_color=, sun_size=deg, fog=density, fog_color=, fog_height=m, glow=(r,g,b), glow_height=0.12)
@@ -139,6 +141,7 @@ morph(_face,blink=x,smile=y): the part that def _face(blink=0,smile=0) makes, mi
  face = morph(_face, blink=keys(t,[(0,0),(0.1,1),(0.2,0)]), smile=0.4) | mat("skin") | bind(p,"head"). A GLB has them as morph targets by name
  shapes only move points: cuts, remesh() and segs alike in all; after it only move, rot, scale, mat, smooth, bind
 part | tag(node=[("key", value)], material=[...]): extras in a GLB: numbers (true is 1) or text; --merge leaves these parts out
+ tag(joint=0..255, mask="name"|uint32, mat_flag=nonnegative, emissive=nonnegative): CDuel aliases of the ordinary node/material extras. Alias wins if same key in one call. Numbers must fit float32 for material fields; quoted mask at most 1024 bytes.
 inst(part,at=[...],rot=,scale=,name=): copies as parts name_0 name_1 ... (name: the part's); join=true gives a list of them, for join()
 group("a/b",["part",...],pivot=(x,y,z)): GLB nodes a > b over the parts (a name takes its inst copies); pivot= is the node origin (hinge, joint)
 pivot("origin"|"center"|"base"|(x,y,z)): the part's node origin in a GLB; as a statement, pivot("base"): of all parts
@@ -178,8 +181,9 @@ scatter(part,count,seed=0,faces=all|top|...): places on its surface, for at=; no
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0|deg|true (20)); bevel(vertical) rounds a prism's inner corners too
 These names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli
-bob eval [--json|--full] [--strict|--no-strict] [--out f.TYPE]... [--draw f.svg] [--format TYPE] [--render f.png|.gif|.y4m] [--fast] [--preview] [--scene] [--merge] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]
-bob eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob inspect [--json] FILE   bob convert IN OUT... [--from U] [--to U]   bob spec [name|topic]...   bob version   TYPE: glb|stl|obj|3mf|step|usdz|usda|ply|off|amf|dae|x3d|wrl|svg
+bob eval [--json|--full] [--strict|--no-strict] [--out f.TYPE]... [--draw f.svg] [--format TYPE] [--render f.png|.gif|.y4m] [--fast] [--preview] [--scene] [--merge] [--bake-ao] [--optimize-map] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]
+bob eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob eval script --view "NAME;FILE.png;PX,PY,PZ;TX,TY,TZ;FOV[;WIDTHxHEIGHT[;LIGHTING.pipe]]" ...   bob inspect [--json] FILE   bob convert IN OUT... [--from U] [--to U]   bob spec [name|topic]...   bob version   TYPE: glb|stl|obj|3mf|step|usdz|usda|ply|off|amf|dae|x3d|wrl|svg
+ --bake-ao [--ao-samples N] [--ao-radius R] [--ao-bias B], --optimize-map: opt-in CDuel static GLB. CLI AO flags enable the bake and override script settings.
  --json: {"ok","elapsed_ms","parts":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0, material if set, layer:true if open on purpose (t=0, leaves), boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}, a line for each, exit 1
  --full: exact, every field (verts tris surface_area eval_ms). inspect reads what load() does; --json: exact
  volume(p), bbox(p) give numbers; section(part,z), clearance(a,b), print(...) write to "log"
@@ -198,3 +202,5 @@ bob eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"]... 
  --format TYPE: the type of --out whatever its suffix
  --visibility (with --json): adds "visibility":{"width":W,"height":H,"parts":{name:{"visible_pixels":N,"visible_bbox_px":[l,t,r,b]|null}}} by a ray per pixel centre: the first surface counts, glass too; ground hides but is no part
  Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant, its sets on top of --set) in one process, writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant k; DIR must exist; --ext: glb) and a --json line each with "script" (and "set") first, in order. One whose files an earlier one wrote fails, the rest still run; any failing exits 1.
+ --view may be repeated: one static evaluation and mesh BVH, independently metered PNG stills. Camera and target use source XYZ; FOV is in degrees, size overrides --size. Add --out model.glb and/or --render base.png if wanted. Cannot be combined with batch, animation, physics or motion blur.
+  Optional lighting file contains only literal world(), sky(), light() and sun() calls. It starts from the base scene lighting, cannot change the HDRI image, and affects only that view. All output paths and names must differ; outputs may not overwrite the script or a lighting preset. GPU/Metal builds use the CPU renderer for named views to share its BVH.
